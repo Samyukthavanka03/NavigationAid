@@ -1,172 +1,182 @@
 from flask import Flask, render_template, Response, jsonify
 from imutils.video import VideoStream
-import numpy as np
+from ultralytics import YOLO
 import cv2
-import imutils
 import time
-import pyttsx3
 import threading
-import os
+import queue
+import pyttsx3
+import torch
 
 app = Flask(__name__)
 
-# Define CLASSES and COLORS
-CLASSES = [
-    "background", "aeroplane", "bicycle", "bird", "boat",
-    "bottle", "bus", "car", "cat", "chair", "cow", "diningtable",
-    "dog", "horse", "motorbike", "person", "pottedplant", "sheep",
-    "sofa", "train", "tvmonitor"
-]
-
-COLORS = np.random.uniform(0, 255, size=(len(CLASSES), 3))
-
-# Initialize global variables
 vs = None
-net = None
 is_detecting = False
+model = None
+object_states = {}
 
+# ---------------- SPEECH ----------------
 engine = pyttsx3.init()
-engine.setProperty('rate', 150)
+engine.setProperty('rate', 160)
+speech_queue = queue.Queue()
 
+def speech_worker():
+    while True:
+        text = speech_queue.get()
+        if text is None:
+            break
+        engine.say(text)
+        engine.runAndWait()
+        speech_queue.task_done()
 
-def speak_detection(label):
-    engine.say(label)
-    engine.runAndWait()
+threading.Thread(target=speech_worker, daemon=True).start()
 
+def speak(text):
+    speech_queue.put(text)
 
+# ---------------- LOAD MODEL ----------------
 def load_model():
-    global net
-    prototxt = os.path.join(
-        os.path.dirname(__file__),
-        "MobileNetSSD_deploy.prototxt.txt"
-    )
-    model = os.path.join(
-        os.path.dirname(__file__),
-        "MobileNetSSD_deploy.caffemodel"
-    )
-    net = cv2.dnn.readNetFromCaffe(prototxt, model)
+    global model
+    if model is None:
+        model = YOLO("yolov8n.pt")
+        model.to("cuda" if torch.cuda.is_available() else "cpu")
 
+# ---------------- DISTANCE ----------------
+def estimate_distance(box_width):
+    if box_width <= 0:
+        return 0
+    KNOWN_WIDTH = 0.5
+    FOCAL_LENGTH = 700
+    return round((KNOWN_WIDTH * FOCAL_LENGTH) / box_width, 2)
 
+# ---------------- DETECTION ----------------
 def detect_objects(frame):
-    frame = imutils.resize(frame, width=600)
-    (h, w) = frame.shape[:2]
+    global object_states
 
-    resized_image = cv2.resize(frame, (300, 300))
-    blob = cv2.dnn.blobFromImage(
-        resized_image, 1 / 127.5, (300, 300), 127.5, swapRB=True
-    )
+    dangerous_objects = [
+        "knife", "scissors", "fork",
+        "car", "bus", "truck",
+        "motorcycle", "train"
+    ]
 
-    net.setInput(blob)
-    predictions = net.forward()
-    detections = []
+    results = model(frame, verbose=False)
+    detected_labels = {}
 
-    for i in np.arange(0, predictions.shape[2]):
-        confidence = predictions[0, 0, i, 2]
+    for result in results:
+        for box in result.boxes:
 
-        if confidence > 0.2:
-            idx = int(predictions[0, 0, i, 1])
-            box = predictions[0, 0, i, 3:7] * np.array([w, h, w, h])
-            (startX, startY, endX, endY) = box.astype("int")
+            x1, y1, x2, y2 = map(int, box.xyxy[0])
+            conf = float(box.conf[0])
+            cls = int(box.cls[0])
+            label = model.names[cls]
 
-            label = f"{CLASSES[idx]}: {confidence * 100:.2f}%"
-            detections.append({
-                "label": CLASSES[idx],
-                "confidence": float(confidence)
-            })
+            if conf < 0.5:
+                continue
 
-            threading.Thread(
-                target=speak_detection,
-                args=(f"I see a {CLASSES[idx]}",)
-            ).start()
+            # ---- Distance ----
+            box_width = x2 - x1
+            distance = estimate_distance(box_width)
 
-            cv2.rectangle(
-                frame, (startX, startY), (endX, endY), COLORS[idx], 2
-            )
+            if distance < 1.5:
+                state = "Near"
+                color = (0, 0, 255)
+            elif distance < 3:
+                state = "Medium"
+                color = (0, 255, 255)
+            else:
+                state = "Far"
+                color = (0, 255, 0)
 
-            y = startY - 15 if startY - 15 > 15 else startY + 15
-            cv2.putText(
-                frame, label, (startX, y),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.5, COLORS[idx], 2
-            )
+            detected_labels[label] = state
 
-    return frame, detections
+            # ---- Draw box ----
+            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+            cv2.rectangle(frame, (x1, y1 - 40), (x2, y1), color, -1)
 
+            cv2.putText(frame,
+                        f"{label} | {distance}m | {state}",
+                        (x1 + 5, y1 - 15),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.6,
+                        (0, 0, 0),
+                        2)
 
+    # -------- SPEAKING LOGIC --------
+    for label, state in detected_labels.items():
+
+        prev_state = object_states.get(label)
+
+        # Speak when new object appears
+        if prev_state is None:
+            speak(f"{label} detected at {state} distance")
+
+        # Speak when distance changes
+        elif prev_state != state:
+            speak(f"{label} is now at {state} distance")
+
+        # Extra danger alert
+        if label in dangerous_objects and state != "Far":
+            speak(f"Warning! {label} nearby")
+
+        object_states[label] = state
+
+    # Remove objects that disappeared
+    for label in list(object_states.keys()):
+        if label not in detected_labels:
+            del object_states[label]
+
+    return frame
+# ---------------- STREAM ----------------
 def generate_frames():
     global vs, is_detecting
 
-    while True:
-        if not is_detecting:
-            break
-
+    while is_detecting:
         frame = vs.read()
         if frame is None:
-            break
+            continue
 
-        frame, detections = detect_objects(frame)
-        ret, buffer = cv2.imencode('.jpg', frame)
+        frame = detect_objects(frame)
+
+        _, buffer = cv2.imencode('.jpg', frame)
         frame = buffer.tobytes()
 
-        yield (
-            b'--frame\r\n'
-            b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n'
-        )
+        yield (b'--frame\r\n'
+               b'Content-Type: image/jpeg\r\n\r\n' +
+               frame + b'\r\n')
 
-
+# ---------------- ROUTES ----------------
 @app.route('/')
 def index():
     return render_template('index.html')
 
-
 @app.route('/start_detection')
 def start_detection():
-    global vs, is_detecting
+    global vs, is_detecting, object_states
 
-    try:
-        print("Start detection button clicked")
+    if not is_detecting:
+        load_model()
+        vs = VideoStream(src=0).start()
+        time.sleep(2)
+        is_detecting = True
+        object_states.clear()
 
-        if not is_detecting:
-            print("Loading model...")
-            load_model()
-
-            print("Starting camera...")
-            vs = VideoStream(src=0).start()
-            time.sleep(2.0)
-
-            if vs is None:
-                print("Camera not opened")
-                return jsonify({'status': 'error'})
-
-            is_detecting = True
-            print("Detection started successfully")
-
-        return jsonify({'status': 'success'})
-
-    except Exception as e:
-        print("ERROR in start_detection:", e)
-        return jsonify({'status': 'error'})
-
-
+    return jsonify({'status': 'success'})
 
 @app.route('/stop_detection')
 def stop_detection():
     global vs, is_detecting
 
-    if is_detecting:
-        is_detecting = False
-        if vs is not None:
-            vs.stop()
+    is_detecting = False
+    if vs:
+        vs.stop()
+        vs = None
 
     return jsonify({'status': 'success'})
 
-
 @app.route('/video_feed')
 def video_feed():
-    return Response(
-        generate_frames(),
-        mimetype='multipart/x-mixed-replace; boundary=frame'
-    )
-
+    return Response(generate_frames(),
+                    mimetype='multipart/x-mixed-replace; boundary=frame')
 
 if __name__ == '__main__':
-    app.run(debug=True)
+    app.run(host='127.0.0.1', port=5000, debug=False)
