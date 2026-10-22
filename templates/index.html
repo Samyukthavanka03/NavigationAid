@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>AI Object Detection</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+    <div class="container">
+        <h1>AI Object Detection System</h1>
+
+        <div class="buttons">
+            <button class="start" onclick="startDetection()">Start Detection</button>
+            <button class="stop" onclick="stopDetection()">Stop Detection</button>
+        </div>
+
+        <h3 id="status">Status: Stopped</h3>
+
+        <div class="video-container">
+            <img id="videoFeed" />
+        </div>
+    </div>
+
+<script>
+function startDetection() {
+    fetch('/start_detection')
+    .then(res => res.json())
+    .then(data => {
+        if(data.status === 'success'){
+            document.getElementById("status").innerText = "Status: Running";
+            document.getElementById("videoFeed").src = "/video_feed";
+        }
+    });
+}
+
+function stopDetection() {
+    fetch('/stop_detection')
+    .then(res => res.json())
+    .then(data => {
+        if(data.status === 'success'){
+            document.getElementById("status").innerText = "Status: Stopped";
+            document.getElementById("videoFeed").src = "";
+        }
+    });
+}
+</script>
+
+</body>
+</html>
